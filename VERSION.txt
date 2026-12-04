@@ -1,18 +1,21 @@
-Version: 1.3.0
-Changes in 1.3.0:
-- Safety check: build fails unless a Deny rule is referenced by the kernel-mode (131) signing scenario,
-  i.e. the rule actually applies to drivers. Previously "has a Deny rule" could pass with it unreferenced.
+Version: 1.3.1
+Changes in 1.3.1:
+- FIX (first real GitHub run): New-CIPolicyRule returns a single List[Rule]; wrapping it in @() produced
+  a 1-element array containing the list, so New-CIPolicy -Rules failed with "Cannot convert ... to
+  Microsoft.SecureBoot.UserConfig.Rule". Rules are now flattened and type-checked before New-CIPolicy.
+  The old "Generated 1 rule object(s)" was counting the list, not the rules.
+1.3.0:
+- Safety check: build fails unless a Deny rule is referenced by the kernel-mode (131) signing scenario.
 - Each XML is validated against Windows' own cipolicy.xsd before it is published.
-- GitHub step output/summary written as UTF-8 without BOM (Windows PowerShell 5.1 Out-File adds a BOM).
-- Upload check: rejects a tiny input/tpd.sys (failed upload / Git LFS pointer) and logs its hash.
-- Bad -ExpectedSha256 now reports through the normal error path (was thrown before the try block).
-- Actions moved to Node 24 versions (checkout@v5, upload-artifact@v7); GitHub removed Node 20 on 2026-09-23.
-- Build.cmd no longer asks for admin (building a policy does not need it).
-- Artifact now includes DEPLOY.txt with Intune steps, event IDs and rollback.
+- GitHub step output/summary written as UTF-8 without BOM.
+- Upload check rejects a tiny input/tpd.sys and logs its hash.
+- Bad -ExpectedSha256 now reports through the normal error path.
+- Actions moved to Node 24 versions (checkout@v5, upload-artifact@v7).
+- Build.cmd no longer asks for admin. Artifact includes DEPLOY.txt.
 1.2.0:
-- Validate job: parse-checks every .ps1 and self-test builds against Windows' own null.sys.
-- Policy version 10.0.<run number>.1 (Audit) / .2 (Enforced) so Audit -> Enforced is an upgrade.
-- Optional workflow input expected_sha256; working copy re-hashed; artifact name includes run number.
-- Repair-ConfigCI checks the required cmdlets exist, not just the module.
-- Export-Driver-For-GitHub.cmd no longer breaks when the folder path contains parentheses.
+- Validate job: parse check + null.sys self-test build.
+- Policy version 10.0.<run number>.1 (Audit) / .2 (Enforced).
+- expected_sha256 workflow input; working copy re-hashed; artifact name includes run number.
+- Repair-ConfigCI checks required cmdlets, not just the module.
+- Export-Driver-For-GitHub.cmd handles parentheses in the folder path.
 1.1.0: GitHub Actions build, fixed PolicyID GUID, output verification, driver export helper.

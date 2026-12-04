@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-  Techloq tpd.sys App Control (WDAC) policy builder - v1.3.0
+  Techloq tpd.sys App Control (WDAC) policy builder - v1.3.1
   Runs locally (Build.cmd) or on a GitHub-hosted Windows runner (.github/workflows/build-policy.yml).
   Building a policy does NOT require admin; it only needs the inbox ConfigCI module (Windows PowerShell 5.1).
 
@@ -182,10 +182,23 @@ try {
         if ($copyHash -ne $hash) { throw "Working copy hash $copyHash differs from source $hash (file changed during build?)" }
 
         Write-Step 'Generating hash deny rules'
-        $rules = @(New-CIPolicyRule -Level Hash -DriverFilePath $copy -Deny)
+        # New-CIPolicyRule returns ONE List[Rule] object (not 8 separate Rule objects), so @(...) gave a
+        # 1-element array holding the whole list, which -Rules cannot bind. Flatten to real Rule objects.
+        $raw = New-CIPolicyRule -Level Hash -DriverFilePath $copy -Deny
+        $rules = New-Object System.Collections.ArrayList
+        foreach ($item in @($raw)) {
+            if ($null -eq $item) { continue }
+            if ($item.GetType().FullName -eq 'Microsoft.SecureBoot.UserConfig.Rule') { [void]$rules.Add($item) }
+            elseif ($item -is [System.Collections.IEnumerable]) {
+                foreach ($r in $item) { if ($null -ne $r) { [void]$rules.Add($r) } }
+            }
+            else { throw "Unexpected object from New-CIPolicyRule: $($item.GetType().FullName)" }
+        }
         if ($rules.Count -lt 1) { throw 'No deny rule was generated.' }
-        Write-Host "Generated $($rules.Count) rule object(s)."
-        New-CIPolicy -FilePath $denyXml -Rules $rules -MultiplePolicyFormat | Out-Null
+        $badTypes = @($rules | Where-Object { $_.GetType().FullName -ne 'Microsoft.SecureBoot.UserConfig.Rule' } | ForEach-Object { $_.GetType().FullName } | Select-Object -Unique)
+        if ($badTypes.Count) { throw "New-CIPolicyRule returned non-Rule objects: $($badTypes -join ', ')" }
+        Write-Host "Generated $($rules.Count) rule(s)."
+        New-CIPolicy -FilePath $denyXml -Rules $rules.ToArray() -MultiplePolicyFormat | Out-Null
 
         foreach ($mode in 'Audit','Enforced') {
             Write-Step "Building $mode policy"
