@@ -1,5 +1,10 @@
-Version: 1.0.3
+Version: 1.1.0
 Changes:
-- Explicitly discovers and imports the inbox ConfigCI module before checking cmdlets.
-- Reports the discovered module version and path.
-- Includes self-elevating Repair-ConfigCI.cmd to inspect/enable Device Guard Tools when available.
+- Builds in GitHub Actions on a windows-latest runner (Windows PowerShell 5.1 + inbox ConfigCI); no local ConfigCI needed.
+- Reads the driver from input\tpd.sys when present (falls back to System32\drivers\tpd.sys locally).
+- Fixes PolicyID: the fixed GUID {7F4B188C-...} is now actually written into PolicyID/BasePolicyID
+  (Set-CIPolicyIdInfo -PolicyId only sets a text label), so the .cip filename matches the policy.
+- Verifies each output: PolicyID, Deny rules present, Audit option present/absent, CIP non-empty.
+- Writes a build summary to the GitHub Actions run page.
+- Removed #Requires -RunAsAdministrator (building a policy does not need admin).
+- Added Export-Driver-For-GitHub.cmd to copy tpd.sys into input\ with hash check.

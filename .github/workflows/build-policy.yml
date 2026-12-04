@@ -1,0 +1,51 @@
+name: Build App Control policy
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'input/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Show build environment
+        shell: powershell
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "OS: $($os.Caption) $($os.Version)"
+          Write-Host "PowerShell: $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
+          Get-Module -ListAvailable ConfigCI | Format-Table Name, Version, Path -AutoSize | Out-String | Write-Host
+          Write-Host "AllowAll.xml present: $(Test-Path "$env:windir\schemas\CodeIntegrity\ExamplePolicies\AllowAll.xml")"
+
+      - name: Check driver input
+        shell: powershell
+        run: |
+          if (-not (Test-Path -LiteralPath 'input\tpd.sys')) {
+            Write-Host '::error::input/tpd.sys is missing. Run Export-Driver-For-GitHub.cmd on the Techloq PC, then upload input\tpd.sys to the input folder of this repo.'
+            exit 1
+          }
+          if ('${{ github.event.repository.private }}' -ne 'true') {
+            Write-Host '::warning::This repository is PUBLIC, so the uploaded tpd.sys is publicly downloadable. Make the repo private (Settings > General > Danger Zone > Change visibility).'
+          }
+
+      - name: Build policy (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\Build-Techloq-Intune-Policy.ps1 -DriverPath "$env:GITHUB_WORKSPACE\input\tpd.sys" -OutputRoot "$env:GITHUB_WORKSPACE\Output"
+
+      - name: Upload policy files
+        uses: actions/upload-artifact@v4
+        with:
+          name: Techloq-AppControl-Policy
+          path: Output/
+          if-no-files-found: error
+          retention-days: 30
