@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-  Techloq tpd.sys App Control (WDAC) policy builder - v1.2.0
+  Techloq tpd.sys App Control (WDAC) policy builder - v1.3.0
   Runs locally (Build.cmd) or on a GitHub-hosted Windows runner (.github/workflows/build-policy.yml).
   Building a policy does NOT require admin; it only needs the inbox ConfigCI module (Windows PowerShell 5.1).
 
@@ -36,16 +36,18 @@ if ([string]::IsNullOrWhiteSpace($DriverPath)) {
 }
 
 $ExpectedHash = '94FB7DAD9A73FE9312C388D1F2207C05A2EC4BB0FF48CA1F6BA4CB681AB27275'
-if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
-    $ExpectedHash = $ExpectedSha256.Trim().ToUpperInvariant()
-    if ($ExpectedHash -notmatch '^[0-9A-F]{64}$') { throw "ExpectedSha256 is not a 64-character hex SHA256: $ExpectedSha256" }
-}
 $Label = 'Techloq tpd.sys exact-hash deny'
 if ($SelfTest) { $Label = 'SELFTEST null.sys - DO NOT DEPLOY' }
 $PolicyId     = [guid]'7F4B188C-A522-46B9-93B9-FDCC43EC4B67'
 $PolicyIdText = '{' + $PolicyId.ToString().ToUpperInvariant() + '}'
 $AllowAll     = Join-Path $env:windir 'schemas\CodeIntegrity\ExamplePolicies\AllowAll.xml'
 $SiNamespace  = 'urn:schemas-microsoft-com:sipolicy'
+
+# Windows PowerShell 5.1 'Out-File -Encoding utf8' writes a BOM; write GitHub command files as UTF-8 without BOM.
+function Add-GitHubFile([string]$Path, [string[]]$Lines) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    [IO.File]::AppendAllText($Path, (($Lines -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
+}
 
 function Write-Step([string]$Text) { Write-Host "==> $Text" -ForegroundColor Cyan }
 
@@ -116,12 +118,33 @@ function Test-BuiltPolicy([string]$XmlPath, [string]$CipPath, [string]$Mode, [st
     if ($pid1 -ne $PolicyIdText) { throw "Verify failed ($Mode): PolicyID is $pid1, expected $PolicyIdText" }
     $denies = @($x.Doc.SelectNodes('/si:SiPolicy/si:FileRules/si:Deny', $x.Ns))
     if ($denies.Count -lt 1) { throw "Verify failed ($Mode): no Deny file rules in policy." }
+    # A Deny rule only takes effect if a signing scenario references it. Drivers are checked by the
+    # kernel-mode scenario (Value 131), so at least one Deny must be referenced there.
+    $kmRefs = @($x.Doc.SelectNodes("/si:SiPolicy/si:SigningScenarios/si:SigningScenario[@Value='131']//si:FileRuleRef/@RuleID", $x.Ns) | ForEach-Object { $_.Value })
+    $denyIds = @($denies | ForEach-Object { $_.GetAttribute('ID') })
+    $kmDenies = @($denyIds | Where-Object { $kmRefs -contains $_ })
+    if ($kmDenies.Count -lt 1) { throw "Verify failed ($Mode): no Deny rule is referenced by the kernel-mode (131) signing scenario, so the driver would NOT be blocked." }
+    # Validate against the inbox App Control schema (what Windows/Intune expect).
+    $xsd = Join-Path $env:windir 'schemas\CodeIntegrity\cipolicy.xsd'
+    if (Test-Path -LiteralPath $xsd) {
+        $settings = New-Object Xml.XmlReaderSettings
+        $settings.ValidationType = [Xml.ValidationType]::Schema
+        [void]$settings.Schemas.Add($SiNamespace, $xsd)
+        $schemaErrors = New-Object Collections.Generic.List[string]
+        $settings.add_ValidationEventHandler({ param($s, $e) $schemaErrors.Add("line $($e.Exception.LineNumber): $($e.Message)") })
+        $reader = [Xml.XmlReader]::Create($XmlPath, $settings)
+        try { while ($reader.Read()) { } } finally { $reader.Dispose() }
+        if ($schemaErrors.Count) { throw "Verify failed ($Mode): XML does not match cipolicy.xsd: $($schemaErrors -join ' | ')" }
+        Write-Host "Schema OK ($Mode): $xsd"
+    } else {
+        Write-Host "cipolicy.xsd not found; schema check skipped." -ForegroundColor Yellow
+    }
     $audit = @($x.Doc.SelectNodes("/si:SiPolicy/si:Rules/si:Rule/si:Option[text()='Enabled:Audit Mode']", $x.Ns)).Count -gt 0
     if ($Mode -eq 'Audit' -and -not $audit) { throw 'Verify failed (Audit): Audit Mode option missing.' }
     if ($Mode -eq 'Enforced' -and $audit) { throw 'Verify failed (Enforced): Audit Mode option still present.' }
     if (-not (Test-Path -LiteralPath $CipPath) -or (Get-Item -LiteralPath $CipPath).Length -lt 1) { throw "Verify failed ($Mode): CIP missing or empty." }
-    Write-Host "VERIFIED ($Mode): Version=$ver, PolicyID=$pid1, DenyRules=$($denies.Count), AuditMode=$audit" -ForegroundColor Green
-    return $denies.Count
+    Write-Host "VERIFIED ($Mode): Version=$ver, PolicyID=$pid1, DenyRules=$($denies.Count) (kernel-mode: $($kmDenies.Count)), AuditMode=$audit" -ForegroundColor Green
+    return $kmDenies.Count
 }
 
 try {
@@ -130,6 +153,11 @@ try {
     foreach ($name in 'New-CIPolicyRule','New-CIPolicy','Merge-CIPolicy','Set-CIPolicyIdInfo','Set-RuleOption','Set-CIPolicyVersion','ConvertFrom-CIPolicy') { Require $name }
 
     Write-Step 'Checking inputs'
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+        $ExpectedHash = $ExpectedSha256.Trim().ToUpperInvariant()
+        if ($ExpectedHash -notmatch '^[0-9A-F]{64}$') { throw "ExpectedSha256 is not a 64-character hex SHA256: $ExpectedSha256" }
+        Write-Host "Using overridden expected SHA256: $ExpectedHash" -ForegroundColor Yellow
+    }
     if (-not (Test-Path -LiteralPath $AllowAll)) { throw "AllowAll.xml missing: $AllowAll" }
     if (-not (Test-Path -LiteralPath $DriverPath)) { throw "tpd.sys missing: $DriverPath" }
     Write-Host "Driver: $DriverPath"
@@ -182,7 +210,7 @@ try {
             $cipHash = (Get-FileHash -LiteralPath $cip -Algorithm SHA256).Hash
             [ordered]@{
                 Mode = $mode; Version = $version; SelfTest = [bool]$SelfTest; PolicyId = $PolicyIdText; TargetFile = (Split-Path -Leaf $DriverPath)
-                TargetSHA256 = $hash; DenyRules = $denyCount; CipSHA256 = $cipHash
+                TargetSHA256 = $hash; KernelDenyRules = $denyCount; CipSHA256 = $cipHash
                 BuiltOn = $env:COMPUTERNAME; BuiltUtc = (Get-Date).ToUniversalTime().ToString('o')
             } | ConvertTo-Json | Set-Content (Join-Path $dir 'manifest.json') -Encoding UTF8
             Write-Host "BUILT: $xml" -ForegroundColor Green
@@ -193,13 +221,27 @@ try {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
 
+    if (-not $SelfTest) {
+        @(
+            'Techloq App Control policy - build output', '',
+            "Driver SHA256 : $hash", "PolicyID      : $PolicyIdText", "Built (UTC)   : $((Get-Date).ToUniversalTime().ToString('u'))", '',
+            '1. Intune > Endpoint security > App Control for Business > create ONE policy,',
+            '   upload Audit\Techloq-tpd-Audit.xml, assign to a single pilot device.',
+            '2. On that device check Event Viewer > Applications and Services Logs > Microsoft >',
+            '   Windows > CodeIntegrity > Operational for event 3076 naming tpd.sys.',
+            '3. Edit the SAME Intune policy, replace the XML with Enforced\Techloq-tpd-Enforced.xml.',
+            '4. Reboot, then look for event 3077 and confirm: sc.exe query tpd  (should not be RUNNING).',
+            '', 'Rollback: unassign/delete the Intune policy, then reboot (a loaded base policy stays active until reboot).'
+        ) | Set-Content -LiteralPath (Join-Path $OutputRoot 'DEPLOY.txt') -Encoding ASCII
+    }
+
     if ($env:GITHUB_STEP_SUMMARY) {
         $title = '## App Control policy build succeeded'
         $tail  = 'Download the **Techloq-AppControl-Policy** artifact below. Import the **Audit** XML into Intune first.'
         if ($SelfTest) { $title = '## Self-test build succeeded (null.sys - not for deployment)'; $tail = 'The ConfigCI pipeline works on this runner. Upload input/tpd.sys to build the real policy.' }
         $lines = @($title, '', "Driver SHA256: ``$hash``", "PolicyID: ``$PolicyIdText``", '',
-                   '| Mode | XML | Version | Deny rules | CIP SHA256 |', '|---|---|---|---|---|') + $summary + @('', $tail)
-        $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+                   '| Mode | XML | Version | Kernel deny rules | CIP SHA256 |', '|---|---|---|---|---|') + $summary + @('', $tail)
+        Add-GitHubFile $env:GITHUB_STEP_SUMMARY $lines
     }
     Write-Host "SUCCESS. Output: $OutputRoot" -ForegroundColor Green
     exit 0
