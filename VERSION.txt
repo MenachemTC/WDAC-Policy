@@ -1,0 +1,5 @@
+Version: 1.0.3
+Changes:
+- Explicitly discovers and imports the inbox ConfigCI module before checking cmdlets.
+- Reports the discovered module version and path.
+- Includes self-elevating Repair-ConfigCI.cmd to inspect/enable Device Guard Tools when available.
