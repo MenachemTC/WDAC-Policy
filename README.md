@@ -1,4 +1,4 @@
-# Techloq Intune App Control policy builder 1.1.0
+# Techloq Intune App Control policy builder 1.2.0
 
 Builds an App Control for Business (WDAC) policy that denies the exact tested `tpd.sys` by hash, in **Audit** and **Enforced** versions, ready to import into Intune.
 
@@ -14,8 +14,10 @@ WDAC hash rules use the file's *Authenticode* hashes (SHA1 + SHA256 of the signe
 
 1. On the Techloq PC, double-click `Export-Driver-For-GitHub.cmd`. It copies the driver to `input\tpd.sys` and checks the hash.
 2. On github.com: **Add file > Upload files**, drag the whole **`input` folder** (not just the file) onto the page so it lands at `input/tpd.sys`, and commit to `main`.
-3. The **Build App Control policy** workflow starts automatically (or run it from **Actions > Build App Control policy > Run workflow**).
-4. Open the finished run and download the **Techloq-AppControl-Policy** artifact (zip with `Audit\` and `Enforced\`).
+3. The **Build App Control policy** workflow starts automatically (or run it from **Actions > Build App Control policy > Run workflow**). It has two jobs:
+   - **Validate** - parse-checks the scripts and does a self-test build against Windows' own `null.sys`, so you can see the pipeline works even before uploading.
+   - **Build** - builds the real policy from `input/tpd.sys`.
+4. Open the finished run and download the **`Techloq-AppControl-Policy-run<N>`** artifact (zip with `Audit\` and `Enforced\`).
 
 ## Build locally
 
@@ -23,4 +25,12 @@ Double-click `Build.cmd` (needs the ConfigCI module; if missing, run `Repair-Con
 
 ## Deploy
 
-Import `Audit\Techloq-tpd-Audit.xml` into a one-device Intune App Control for Business pilot first. After validating expected 3076 events, switch to `Enforced\Techloq-tpd-Enforced.xml` and verify 3077 events plus `tpd` stopped/absent after reboot. Both versions share PolicyID `{7F4B188C-A522-46B9-93B9-FDCC43EC4B67}`.
+1. Create **one** Intune App Control for Business profile, upload `Audit\Techloq-tpd-Audit.xml`, assign to a one-device pilot group. Check for 3076 (audit) events for `tpd.sys`.
+2. To enforce, **edit that same profile** and replace the XML with `Enforced\Techloq-tpd-Enforced.xml`.
+3. After reboot, verify 3077 (block) events and that `tpd` is stopped/absent.
+
+Why the same profile: both XMLs share PolicyID `{7F4B188C-A522-46B9-93B9-FDCC43EC4B67}`, and Windows keys App Control policies by that ID. Two separate Intune profiles with the same ID would compete for one slot, and unassigning one could remove the policy the other just installed. (Reasoned from how the ApplicationControl CSP keys policies by ID; not lab-tested here.) The Enforced version number is always higher than Audit, so the swap is an upgrade.
+
+## If Techloq updates tpd.sys
+
+The build refuses any file whose SHA256 doesn't match the tested one. After re-testing a new version, upload it and run the workflow manually with the new hash in **expected_sha256**.

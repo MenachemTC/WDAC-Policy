@@ -10,6 +10,8 @@ if not "%ERRORLEVEL%"=="0" (
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0Export-Driver-For-GitHub.ps1"
 set "EXITCODE=%ERRORLEVEL%"
 echo.
-if "%EXITCODE%"=="0" (echo EXPORT SUCCEEDED. Folder: %~dp0input) else (echo EXPORT FAILED with exit code %EXITCODE%.)
+rem Separate lines, no ( ) blocks: a folder path containing ")" would break a parenthesized block.
+if "%EXITCODE%"=="0" echo EXPORT SUCCEEDED. Upload this folder: "%~dp0input"
+if not "%EXITCODE%"=="0" echo EXPORT FAILED with exit code %EXITCODE%.
 pause
 exit /b %EXITCODE%

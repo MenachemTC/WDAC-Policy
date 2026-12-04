@@ -1,10 +1,13 @@
-Version: 1.1.0
-Changes:
-- Builds in GitHub Actions on a windows-latest runner (Windows PowerShell 5.1 + inbox ConfigCI); no local ConfigCI needed.
-- Reads the driver from input\tpd.sys when present (falls back to System32\drivers\tpd.sys locally).
-- Fixes PolicyID: the fixed GUID {7F4B188C-...} is now actually written into PolicyID/BasePolicyID
-  (Set-CIPolicyIdInfo -PolicyId only sets a text label), so the .cip filename matches the policy.
-- Verifies each output: PolicyID, Deny rules present, Audit option present/absent, CIP non-empty.
-- Writes a build summary to the GitHub Actions run page.
-- Removed #Requires -RunAsAdministrator (building a policy does not need admin).
-- Added Export-Driver-For-GitHub.cmd to copy tpd.sys into input\ with hash check.
+Version: 1.2.0
+Changes in 1.2.0:
+- New "validate" job runs on every script/workflow push, no tpd.sys needed: parse-checks every .ps1
+  and does a full self-test build against Windows' own null.sys. Proves the ConfigCI pipeline works.
+- Policy version (VersionEx) is now 10.0.<run number>.1 for Audit and .2 for Enforced, so swapping
+  Audit -> Enforced (or a newer build) in the same Intune profile is never a version downgrade.
+- Optional workflow input expected_sha256 for a re-tested newer Techloq driver (hash check still enforced).
+- Builder re-hashes its working copy to make sure the file did not change mid-build.
+- Artifact name includes the run number so downloads from different runs don't get mixed up.
+- Repair-ConfigCI now checks the required cmdlets exist, not just the module (the module can exist
+  while New-CIPolicyRule is missing, which is the error seen locally); it previously said "already available".
+- Export-Driver-For-GitHub.cmd no longer breaks when the folder path contains parentheses.
+1.1.0: GitHub Actions build, fixed PolicyID GUID, output verification, driver export helper.

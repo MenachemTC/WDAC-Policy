@@ -2,18 +2,30 @@ name: Build App Control policy
 
 on:
   workflow_dispatch:
+    inputs:
+      expected_sha256:
+        description: 'Only if Techloq updated tpd.sys and you re-tested it: the new SHA256. Leave empty to use the tested hash.'
+        required: false
+        default: ''
   push:
     branches: [main]
     paths:
       - 'input/**'
+      - '*.ps1'
+      - '.github/workflows/build-policy.yml'
 
 permissions:
   contents: read
 
+concurrency:
+  group: build-policy-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
+  validate:
+    name: Validate scripts + self-test build
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -27,25 +39,59 @@ jobs:
           Get-Module -ListAvailable ConfigCI | Format-Table Name, Version, Path -AutoSize | Out-String | Write-Host
           Write-Host "AllowAll.xml present: $(Test-Path "$env:windir\schemas\CodeIntegrity\ExamplePolicies\AllowAll.xml")"
 
+      - name: Parse-check every PowerShell script
+        shell: powershell
+        run: |
+          $bad = 0
+          foreach ($f in Get-ChildItem -Path . -Filter *.ps1 -Recurse) {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors) {
+              foreach ($e in $errors) { Write-Host "::error file=$($f.Name),line=$($e.Extent.StartLineNumber)::$($e.Message)" }
+              $bad++
+            } else { Write-Host "OK  $($f.Name)" }
+          }
+          if ($bad) { exit 1 }
+
+      - name: Self-test build (null.sys, proves ConfigCI pipeline works)
+        shell: powershell
+        run: .\Build-Techloq-Intune-Policy.ps1 -SelfTest -OutputRoot "$env:RUNNER_TEMP\SelfTest"
+
+  build:
+    name: Build Techloq policy
+    needs: validate
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
       - name: Check driver input
+        id: input
         shell: powershell
         run: |
           if (-not (Test-Path -LiteralPath 'input\tpd.sys')) {
-            Write-Host '::error::input/tpd.sys is missing. Run Export-Driver-For-GitHub.cmd on the Techloq PC, then upload input\tpd.sys to the input folder of this repo.'
-            exit 1
+            Write-Host '::notice::input/tpd.sys has not been uploaded yet, so only the self-test ran. Run Export-Driver-For-GitHub.cmd on the Techloq PC and upload input\tpd.sys.'
+            "present=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
           }
+          "present=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           if ('${{ github.event.repository.private }}' -ne 'true') {
             Write-Host '::warning::This repository is PUBLIC, so the uploaded tpd.sys is publicly downloadable. Make the repo private (Settings > General > Danger Zone > Change visibility).'
           }
 
       - name: Build policy (Windows PowerShell 5.1)
+        if: steps.input.outputs.present == 'true'
         shell: powershell
-        run: .\Build-Techloq-Intune-Policy.ps1 -DriverPath "$env:GITHUB_WORKSPACE\input\tpd.sys" -OutputRoot "$env:GITHUB_WORKSPACE\Output"
+        env:
+          EXPECTED_SHA256: ${{ github.event.inputs.expected_sha256 }}
+        run: .\Build-Techloq-Intune-Policy.ps1 -DriverPath "$env:GITHUB_WORKSPACE\input\tpd.sys" -OutputRoot "$env:GITHUB_WORKSPACE\Output" -ExpectedSha256 "$env:EXPECTED_SHA256"
 
       - name: Upload policy files
+        if: steps.input.outputs.present == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: Techloq-AppControl-Policy
+          name: Techloq-AppControl-Policy-run${{ github.run_number }}
           path: Output/
           if-no-files-found: error
           retention-days: 30

@@ -1,13 +1,21 @@
 #Requires -Version 5.1
 <#
-  Techloq tpd.sys App Control (WDAC) policy builder - v1.1.0
+  Techloq tpd.sys App Control (WDAC) policy builder - v1.2.0
   Runs locally (Build.cmd) or on a GitHub-hosted Windows runner (.github/workflows/build-policy.yml).
   Building a policy does NOT require admin; it only needs the inbox ConfigCI module (Windows PowerShell 5.1).
+
+  -SelfTest       Builds the whole pipeline against a built-in Windows driver (null.sys) and skips the
+                  tpd.sys hash check. Proves the build works without uploading tpd.sys. Output is NOT for deployment.
+  -ExpectedSha256 Override the tested tpd.sys SHA256 (only if Techloq updated the driver and you re-tested it).
+  -BuildNumber    Goes into the policy version (10.0.<BuildNumber>.1 Audit / .2 Enforced). Defaults to GITHUB_RUN_NUMBER or 0.
 #>
 [CmdletBinding()]
 param(
     [string]$DriverPath,
-    [string]$OutputRoot
+    [string]$OutputRoot,
+    [switch]$SelfTest,
+    [string]$ExpectedSha256,
+    [int]$BuildNumber = -1
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -15,6 +23,12 @@ $ErrorActionPreference = 'Stop'
 $ScriptDirectory = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($ScriptDirectory)) { $ScriptDirectory = (Get-Location).Path }
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) { $OutputRoot = Join-Path $ScriptDirectory 'Output' }
+if ($BuildNumber -lt 0) {
+    $BuildNumber = 0
+    if ($env:GITHUB_RUN_NUMBER) { [void][int]::TryParse($env:GITHUB_RUN_NUMBER, [ref]$BuildNumber) }
+}
+if ($BuildNumber -gt 65535) { $BuildNumber = $BuildNumber % 65536 }   # each version part is 16-bit
+if ($SelfTest -and [string]::IsNullOrWhiteSpace($DriverPath)) { $DriverPath = Join-Path $env:windir 'System32\drivers\null.sys' }
 if ([string]::IsNullOrWhiteSpace($DriverPath)) {
     $repoCopy = Join-Path $ScriptDirectory 'input\tpd.sys'
     if (Test-Path -LiteralPath $repoCopy) { $DriverPath = $repoCopy }
@@ -22,6 +36,12 @@ if ([string]::IsNullOrWhiteSpace($DriverPath)) {
 }
 
 $ExpectedHash = '94FB7DAD9A73FE9312C388D1F2207C05A2EC4BB0FF48CA1F6BA4CB681AB27275'
+if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+    $ExpectedHash = $ExpectedSha256.Trim().ToUpperInvariant()
+    if ($ExpectedHash -notmatch '^[0-9A-F]{64}$') { throw "ExpectedSha256 is not a 64-character hex SHA256: $ExpectedSha256" }
+}
+$Label = 'Techloq tpd.sys exact-hash deny'
+if ($SelfTest) { $Label = 'SELFTEST null.sys - DO NOT DEPLOY' }
 $PolicyId     = [guid]'7F4B188C-A522-46B9-93B9-FDCC43EC4B67'
 $PolicyIdText = '{' + $PolicyId.ToString().ToUpperInvariant() + '}'
 $AllowAll     = Join-Path $env:windir 'schemas\CodeIntegrity\ExamplePolicies\AllowAll.xml'
@@ -43,6 +63,13 @@ Do not use Install-Module ConfigCI; ConfigCI is a Windows component, not a Power
     }
     Import-Module $module.Path -Force -ErrorAction Stop
     Write-Host "Loaded ConfigCI $($module.Version) from $($module.Path)"
+}
+
+function Get-PolicyVersion([string]$Mode) {
+    # Enforced is always higher than Audit, and later builds are higher than earlier ones,
+    # so replacing the XML in the same Intune profile is never treated as a downgrade.
+    $part = 1; if ($Mode -eq 'Enforced') { $part = 2 }
+    return "10.0.$BuildNumber.$part"
 }
 
 function Require([string]$Name) {
@@ -81,8 +108,10 @@ function Set-FixedPolicyGuid([string]$Path) {
     $x.Doc.Save($Path)
 }
 
-function Test-BuiltPolicy([string]$XmlPath, [string]$CipPath, [string]$Mode) {
+function Test-BuiltPolicy([string]$XmlPath, [string]$CipPath, [string]$Mode, [string]$Version) {
     $x = Get-PolicyXml $XmlPath
+    $ver = $x.Doc.SelectSingleNode('/si:SiPolicy/si:VersionEx', $x.Ns).InnerText
+    if ($ver -ne $Version) { throw "Verify failed ($Mode): VersionEx is $ver, expected $Version" }
     $pid1 = $x.Doc.SelectSingleNode('/si:SiPolicy/si:PolicyID', $x.Ns).InnerText
     if ($pid1 -ne $PolicyIdText) { throw "Verify failed ($Mode): PolicyID is $pid1, expected $PolicyIdText" }
     $denies = @($x.Doc.SelectNodes('/si:SiPolicy/si:FileRules/si:Deny', $x.Ns))
@@ -91,22 +120,27 @@ function Test-BuiltPolicy([string]$XmlPath, [string]$CipPath, [string]$Mode) {
     if ($Mode -eq 'Audit' -and -not $audit) { throw 'Verify failed (Audit): Audit Mode option missing.' }
     if ($Mode -eq 'Enforced' -and $audit) { throw 'Verify failed (Enforced): Audit Mode option still present.' }
     if (-not (Test-Path -LiteralPath $CipPath) -or (Get-Item -LiteralPath $CipPath).Length -lt 1) { throw "Verify failed ($Mode): CIP missing or empty." }
-    Write-Host "VERIFIED ($Mode): PolicyID=$pid1, DenyRules=$($denies.Count), AuditMode=$audit" -ForegroundColor Green
+    Write-Host "VERIFIED ($Mode): Version=$ver, PolicyID=$pid1, DenyRules=$($denies.Count), AuditMode=$audit" -ForegroundColor Green
     return $denies.Count
 }
 
 try {
     Write-Step 'Loading ConfigCI'
     Import-ConfigCIModule
-    foreach ($name in 'New-CIPolicyRule','New-CIPolicy','Merge-CIPolicy','Set-CIPolicyIdInfo','Set-RuleOption','ConvertFrom-CIPolicy') { Require $name }
+    foreach ($name in 'New-CIPolicyRule','New-CIPolicy','Merge-CIPolicy','Set-CIPolicyIdInfo','Set-RuleOption','Set-CIPolicyVersion','ConvertFrom-CIPolicy') { Require $name }
 
     Write-Step 'Checking inputs'
     if (-not (Test-Path -LiteralPath $AllowAll)) { throw "AllowAll.xml missing: $AllowAll" }
     if (-not (Test-Path -LiteralPath $DriverPath)) { throw "tpd.sys missing: $DriverPath" }
     Write-Host "Driver: $DriverPath"
     $hash = (Get-FileHash -LiteralPath $DriverPath -Algorithm SHA256).Hash.ToUpperInvariant()
-    if ($hash -ne $ExpectedHash) { throw "Safety stop: found SHA256 $hash; expected $ExpectedHash" }
-    Write-Host "SHA256 matches the tested build: $hash" -ForegroundColor Green
+    if ($SelfTest) {
+        Write-Host "SELF-TEST: hash check skipped (SHA256 $hash). Output is for pipeline testing only." -ForegroundColor Yellow
+    } elseif ($hash -ne $ExpectedHash) {
+        throw "Safety stop: found SHA256 $hash; expected $ExpectedHash. If Techloq updated the driver and you re-tested it, pass -ExpectedSha256 (or the workflow input)."
+    } else {
+        Write-Host "SHA256 matches the tested build: $hash" -ForegroundColor Green
+    }
 
     New-Item -ItemType Directory -Path $OutputRoot -Force | Out-Null
     $work = Join-Path ([IO.Path]::GetTempPath()) ('wdacbuild-' + [guid]::NewGuid().ToString('N'))
@@ -116,6 +150,8 @@ try {
     $summary = @()
     try {
         Copy-Shared $DriverPath $copy
+        $copyHash = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToUpperInvariant()
+        if ($copyHash -ne $hash) { throw "Working copy hash $copyHash differs from source $hash (file changed during build?)" }
 
         Write-Step 'Generating hash deny rules'
         $rules = @(New-CIPolicyRule -Level Hash -DriverFilePath $copy -Deny)
@@ -129,10 +165,12 @@ try {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
             $xml = Join-Path $dir "Techloq-tpd-$mode.xml"
             $cip = Join-Path $dir ($PolicyIdText + '.cip')
+            $version = Get-PolicyVersion $mode
 
             Merge-CIPolicy -PolicyPaths $AllowAll, $denyXml -OutputFilePath $xml | Out-Null
             Set-FixedPolicyGuid $xml
-            Set-CIPolicyIdInfo -FilePath $xml -PolicyName "Techloq tpd.sys exact-hash deny - $mode" | Out-Null
+            Set-CIPolicyIdInfo -FilePath $xml -PolicyName "$Label - $mode" | Out-Null
+            Set-CIPolicyVersion -FilePath $xml -Version $version | Out-Null
             Set-RuleOption -FilePath $xml -Option 6  | Out-Null   # Unsigned System Integrity Policy
             Set-RuleOption -FilePath $xml -Option 16 | Out-Null   # Update Policy No Reboot
             Set-RuleOption -FilePath $xml -Option 17 | Out-Null   # Allow Supplemental Policies
@@ -140,25 +178,27 @@ try {
             else { Set-RuleOption -FilePath $xml -Option 3 -Delete -ErrorAction SilentlyContinue | Out-Null }   # verified below
             ConvertFrom-CIPolicy -XmlFilePath $xml -BinaryFilePath $cip | Out-Null
 
-            $denyCount = Test-BuiltPolicy $xml $cip $mode
+            $denyCount = Test-BuiltPolicy $xml $cip $mode $version
             $cipHash = (Get-FileHash -LiteralPath $cip -Algorithm SHA256).Hash
             [ordered]@{
-                Mode = $mode; PolicyId = $PolicyIdText; TargetFile = 'tpd.sys'
+                Mode = $mode; Version = $version; SelfTest = [bool]$SelfTest; PolicyId = $PolicyIdText; TargetFile = (Split-Path -Leaf $DriverPath)
                 TargetSHA256 = $hash; DenyRules = $denyCount; CipSHA256 = $cipHash
                 BuiltOn = $env:COMPUTERNAME; BuiltUtc = (Get-Date).ToUniversalTime().ToString('o')
             } | ConvertTo-Json | Set-Content (Join-Path $dir 'manifest.json') -Encoding UTF8
             Write-Host "BUILT: $xml" -ForegroundColor Green
             Write-Host "BUILT: $cip" -ForegroundColor Green
-            $summary += "| $mode | ``Techloq-tpd-$mode.xml`` | $denyCount | ``$cipHash`` |"
+            $summary += "| $mode | ``Techloq-tpd-$mode.xml`` | ``$version`` | $denyCount | ``$cipHash`` |"
         }
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     if ($env:GITHUB_STEP_SUMMARY) {
-        $lines = @('## App Control policy build succeeded', '', "Driver SHA256: ``$hash``", "PolicyID: ``$PolicyIdText``", '',
-                   '| Mode | XML for Intune | Deny rules | CIP SHA256 |', '|---|---|---|---|') + $summary +
-                 @('', 'Download the **Techloq-AppControl-Policy** artifact below. Import the **Audit** XML into Intune first.')
+        $title = '## App Control policy build succeeded'
+        $tail  = 'Download the **Techloq-AppControl-Policy** artifact below. Import the **Audit** XML into Intune first.'
+        if ($SelfTest) { $title = '## Self-test build succeeded (null.sys - not for deployment)'; $tail = 'The ConfigCI pipeline works on this runner. Upload input/tpd.sys to build the real policy.' }
+        $lines = @($title, '', "Driver SHA256: ``$hash``", "PolicyID: ``$PolicyIdText``", '',
+                   '| Mode | XML | Version | Deny rules | CIP SHA256 |', '|---|---|---|---|---|') + $summary + @('', $tail)
         $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
     }
     Write-Host "SUCCESS. Output: $OutputRoot" -ForegroundColor Green
